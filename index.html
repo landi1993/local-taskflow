@@ -20,6 +20,7 @@
       <div class="board-title-wrap">
         <input id="boardTitle" class="board-title" value="Mein Board" spellcheck="false" />
       </div>
+      <span id="boardLockBadge" class="board-lock-badge hidden" title="Passwortgeschützt">🔒</span>
       <div class="board-switcher-wrap">
         <button id="btnBoardSwitcher" class="btn-board-switcher" title="Board wechseln">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
@@ -61,6 +62,8 @@
         </button>
         <div id="menuDropdown" class="menu-dropdown hidden">
           <button id="btnWorkflow" class="menu-item">⚙️ Workflow anpassen</button>
+          <div id="securityMenuItems"></div>
+          <div class="menu-sep"></div>
           <button id="btnExport" class="menu-item">⬇️ Alle Boards exportieren</button>
           <button id="btnImport" class="menu-item">⬆️ Aus JSON importieren</button>
           <button id="btnTheme" class="menu-item">🌓 Hell / Dunkel</button>
@@ -171,6 +174,29 @@
     <div class="modal-footer">
       <div class="spacer"></div>
       <button class="btn btn-primary" data-close>Fertig</button>
+    </div>
+  </div>
+</div>
+
+<!-- Password Modal -->
+<div id="passwordModal" class="modal-overlay hidden">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h2 id="passwordModalTitle">Board sichern</h2>
+      <button class="modal-close" data-close>&times;</button>
+    </div>
+    <div class="modal-body">
+      <p id="passwordModalHint" class="hint"></p>
+      <label class="field-label">Passwort</label>
+      <input id="pwField1" class="field-input" type="password" autocomplete="new-password" />
+      <label class="field-label">Passwort wiederholen</label>
+      <input id="pwField2" class="field-input" type="password" autocomplete="new-password" />
+      <p id="passwordModalError" class="field-error hidden"></p>
+    </div>
+    <div class="modal-footer">
+      <div class="spacer"></div>
+      <button class="btn btn-ghost" data-close>Abbrechen</button>
+      <button id="btnPasswordModalSave" class="btn btn-primary">Speichern</button>
     </div>
   </div>
 </div>

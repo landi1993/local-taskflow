@@ -17,6 +17,11 @@
   let draggedTaskId = null;
   let draggedColIndex = null;
   let draggedBoardIndex = null;
+  let passwordModalMode = null; // 'secure' | 'change'
+
+  // Derived AES keys for unlocked secured boards, kept only in memory for
+  // this session (never persisted) — reload or "Board sperren" clears them.
+  const unlockedKeys = new Map();
 
   const filters = { search: "", priority: "", assignee: "" };
 
@@ -88,8 +93,166 @@
     return boards.find((b) => b.id === activeBoardId);
   }
 
+  function isActiveBoardLocked() {
+    const board = activeBoard();
+    return !!(board.secured && !unlockedKeys.has(board.id));
+  }
+
   function nextBoardColor(index) {
     return BOARD_PALETTE[index % BOARD_PALETTE.length];
+  }
+
+  // ---------------------------------------------------------------------
+  // Encryption — AES-256-GCM with a PBKDF2-derived key. The password is
+  // never stored; a secured board's columns+tasks only exist as ciphertext
+  // in IndexedDB, and the derived key lives only in memory for this tab.
+  // ---------------------------------------------------------------------
+  const PBKDF2_ITERATIONS = 250000;
+
+  function randomBytes(len) {
+    return crypto.getRandomValues(new Uint8Array(len));
+  }
+
+  function toB64(bytes) {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function fromB64(b64) {
+    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  }
+
+  async function deriveKey(password, saltBytes) {
+    const keyMaterial = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(password),
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: saltBytes, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+      keyMaterial,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+
+  async function encryptPayload(key, payloadObj) {
+    const iv = randomBytes(12);
+    const data = new TextEncoder().encode(JSON.stringify(payloadObj));
+    const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data);
+    return { iv: toB64(iv), cipher: toB64(new Uint8Array(cipherBuf)) };
+  }
+
+  async function decryptPayload(key, ivB64, cipherB64) {
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromB64(ivB64) },
+      key,
+      fromB64(cipherB64)
+    );
+    return JSON.parse(new TextDecoder().decode(plainBuf));
+  }
+
+  function cryptoAvailable() {
+    return !!(window.crypto && window.crypto.subtle);
+  }
+
+  // Attempts to unlock `board` with `password`; returns the decrypted
+  // {columns, tasks} payload on success, or null on a wrong password.
+  async function tryUnlockBoard(board, password) {
+    try {
+      const key = await deriveKey(password, fromB64(board.salt));
+      const payload = await decryptPayload(key, board.iv, board.cipher);
+      unlockedKeys.set(board.id, key);
+      return payload;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Re-encrypts the active board's current in-memory columns+tasks with its
+  // cached key. Called after every mutation to a secured, unlocked board.
+  async function persistSecuredBoard() {
+    const board = activeBoard();
+    const key = unlockedKeys.get(board.id);
+    const { iv, cipher } = await encryptPayload(key, { columns, tasks });
+    board.iv = iv;
+    board.cipher = cipher;
+    board.updatedAt = Date.now();
+    await TaskDB.putBoard(board);
+  }
+
+  async function secureActiveBoardWithPassword(password) {
+    const board = activeBoard();
+    const salt = randomBytes(16);
+    const key = await deriveKey(password, salt);
+    const { iv, cipher } = await encryptPayload(key, { columns, tasks });
+
+    delete board.columns;
+    board.secured = true;
+    board.salt = toB64(salt);
+    board.iv = iv;
+    board.cipher = cipher;
+    board.updatedAt = Date.now();
+
+    await TaskDB.deleteTasksByBoard(board.id);
+    await TaskDB.putBoard(board);
+    unlockedKeys.set(board.id, key);
+  }
+
+  async function changeActiveBoardPassword(password) {
+    const board = activeBoard();
+    const salt = randomBytes(16);
+    const key = await deriveKey(password, salt);
+    const { iv, cipher } = await encryptPayload(key, { columns, tasks });
+    board.salt = toB64(salt);
+    board.iv = iv;
+    board.cipher = cipher;
+    board.updatedAt = Date.now();
+    unlockedKeys.set(board.id, key);
+    await TaskDB.putBoard(board);
+  }
+
+  async function removePasswordFromActiveBoard() {
+    const board = activeBoard();
+    board.columns = columns;
+    board.secured = false;
+    delete board.salt;
+    delete board.iv;
+    delete board.cipher;
+    board.updatedAt = Date.now();
+    unlockedKeys.delete(board.id);
+
+    await TaskDB.putTasks(tasks);
+    await TaskDB.putBoard(board);
+  }
+
+  function lockActiveBoard() {
+    const board = activeBoard();
+    unlockedKeys.delete(board.id);
+    loadActiveBoardData();
+    showToast("Board gesperrt.");
+  }
+
+  // Task/column mutations route through these so secured boards persist as
+  // a re-encrypted blob instead of writing plaintext rows to IndexedDB.
+  async function persistNewOrUpdatedTask(task) {
+    if (activeBoard().secured) return persistSecuredBoard();
+    return TaskDB.putTask(task);
+  }
+  async function persistUpdatedTasks(list) {
+    if (activeBoard().secured) return persistSecuredBoard();
+    return TaskDB.putTasks(list);
+  }
+  async function persistDeletedTask(id) {
+    if (activeBoard().secured) return persistSecuredBoard();
+    return TaskDB.deleteTask(id);
   }
 
   // ---------------------------------------------------------------------
@@ -97,6 +260,10 @@
   // ---------------------------------------------------------------------
   async function persistColumns() {
     const board = activeBoard();
+    if (board.secured) {
+      await persistSecuredBoard();
+      return;
+    }
     board.columns = columns;
     board.updatedAt = Date.now();
     await TaskDB.putBoard(board);
@@ -147,6 +314,7 @@
       id: uid(),
       name: legacyTitle || "Mein Board",
       color: BOARD_PALETTE[0],
+      secured: false,
       columns: legacyColumns || DEFAULT_COLUMNS(),
       order: 0,
       createdAt: Date.now(),
@@ -169,12 +337,71 @@
 
   async function loadActiveBoardData() {
     const board = activeBoard();
-    columns = board.columns;
-    tasks = await TaskDB.getTasksByBoard(activeBoardId);
     document.getElementById("boardTitle").value = board.name;
+    document.getElementById("boardLockBadge").classList.toggle("hidden", !board.secured);
+
+    if (board.secured && unlockedKeys.has(board.id)) {
+      const payload = await decryptPayload(unlockedKeys.get(board.id), board.iv, board.cipher);
+      columns = payload.columns || DEFAULT_COLUMNS();
+      tasks = payload.tasks || [];
+      renderBoard();
+    } else if (board.secured) {
+      columns = [];
+      tasks = [];
+      renderLockedBoard(board);
+    } else {
+      columns = board.columns;
+      tasks = await TaskDB.getTasksByBoard(activeBoardId);
+      renderBoard();
+    }
+
     await renderBoardSwitcher();
     renderAssigneeFilter();
-    renderBoard();
+  }
+
+  function renderLockedBoard(board) {
+    const boardEl = document.getElementById("board");
+    boardEl.innerHTML = "";
+    document.getElementById("emptyState").classList.add("hidden");
+
+    const wrap = document.createElement("div");
+    wrap.className = "locked-board";
+    wrap.innerHTML = `
+      <div class="locked-icon">🔒</div>
+      <h2>${escapeHtml(board.name)}</h2>
+      <p>Dieses Board ist passwortgeschützt.</p>
+      <form id="unlockForm" class="unlock-form" autocomplete="off">
+        <input id="unlockPasswordInput" type="password" placeholder="Passwort" />
+        <button id="unlockSubmitBtn" type="submit" class="btn btn-primary">Entsperren</button>
+      </form>
+      <p id="unlockError" class="field-error hidden">Falsches Passwort.</p>
+    `;
+    boardEl.appendChild(wrap);
+
+    const form = document.getElementById("unlockForm");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pwInput = document.getElementById("unlockPasswordInput");
+      const submitBtn = document.getElementById("unlockSubmitBtn");
+      const errorEl = document.getElementById("unlockError");
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Entsperre…";
+      const payload = await tryUnlockBoard(board, pwInput.value);
+      if (!payload) {
+        errorEl.classList.remove("hidden");
+        pwInput.value = "";
+        pwInput.focus();
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Entsperren";
+        return;
+      }
+      columns = payload.columns || DEFAULT_COLUMNS();
+      tasks = payload.tasks || [];
+      renderBoard();
+      renderAssigneeFilter();
+      renderBoardSwitcher();
+    });
+    setTimeout(() => document.getElementById("unlockPasswordInput")?.focus(), 30);
   }
 
   async function seedDemoData(board) {
@@ -250,16 +477,22 @@
   // ---------------------------------------------------------------------
   async function renderBoardSwitcher() {
     document.getElementById("boardTitle").value = activeBoard().name;
+    document.getElementById("boardLockBadge").classList.toggle("hidden", !activeBoard().secured);
     const list = document.getElementById("boardSwitcherList");
     list.innerHTML = "";
-    const counts = await Promise.all(boards.map((b) => TaskDB.countTasksByBoard(b.id)));
+    const counts = await Promise.all(
+      boards.map((b) => (b.secured ? Promise.resolve(null) : TaskDB.countTasksByBoard(b.id)))
+    );
     boards.forEach((b, idx) => {
       const btn = document.createElement("button");
       btn.className = "board-switcher-item" + (b.id === activeBoardId ? " active" : "");
+      const countHtml = b.secured
+        ? `<span class="board-switcher-count" title="Passwortgeschützt">🔒</span>`
+        : `<span class="board-switcher-count">${counts[idx]}</span>`;
       btn.innerHTML = `
         <span class="board-switcher-dot" style="background:${escapeHtml(b.color || "#6366f1")}"></span>
         <span class="board-switcher-name" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
-        <span class="board-switcher-count">${counts[idx]}</span>
+        ${countHtml}
       `;
       btn.addEventListener("click", () => switchBoard(b.id));
       list.appendChild(btn);
@@ -286,6 +519,7 @@
       id: uid(),
       name: "Neues Board",
       color: nextBoardColor(boards.length),
+      secured: false,
       columns: DEFAULT_COLUMNS(),
       order: boards.length ? Math.max(...boards.map((b) => b.order ?? 0)) + 1 : 0,
       createdAt: Date.now(),
@@ -302,6 +536,7 @@
       id: uid(),
       name: "Neues Board",
       color: nextBoardColor(boards.length),
+      secured: false,
       columns: DEFAULT_COLUMNS(),
       order: boards.length ? Math.max(...boards.map((b) => b.order ?? 0)) + 1 : 0,
       createdAt: Date.now(),
@@ -330,6 +565,7 @@
         <span class="col-drag-handle">⠿</span>
         <input type="color" class="col-color" value="${escapeHtml(b.color || "#6366f1")}" title="Farbe" />
         <input type="text" class="col-name-input" value="${escapeHtml(b.name)}" maxlength="60" />
+        ${b.secured ? '<span title="Passwortgeschützt">🔒</span>' : ""}
         <button class="col-delete" title="Board löschen">🗑️</button>
       `;
 
@@ -392,6 +628,7 @@
         await TaskDB.deleteTasksByBoard(boardId);
         await TaskDB.deleteBoard(boardId);
         boards = boards.filter((bb) => bb.id !== boardId);
+        unlockedKeys.delete(boardId);
         if (activeBoardId === boardId) {
           activeBoardId = boards[0].id;
           await persistActiveBoardId();
@@ -607,7 +844,7 @@
       t.updatedAt = Date.now();
       changed.push(t);
     });
-    await TaskDB.putTasks(changed);
+    await persistUpdatedTasks(changed);
     renderBoard();
   }
 
@@ -622,6 +859,10 @@
   }
 
   function openTaskModal(taskId, presetStatus) {
+    if (isActiveBoardLocked()) {
+      showToast("Bitte zuerst das Board entsperren.");
+      return;
+    }
     editingTaskId = taskId || null;
     populateStatusSelect();
 
@@ -683,7 +924,7 @@
       Object.assign(task, { title, description, status, priority, assignee, dueDate, labels });
       if (statusChanged) task.order = nextOrderInColumn(status);
       task.updatedAt = Date.now();
-      await TaskDB.putTask(task);
+      await persistNewOrUpdatedTask(task);
     } else {
       const task = {
         id: uid(),
@@ -700,7 +941,7 @@
         updatedAt: Date.now(),
       };
       tasks.push(task);
-      await TaskDB.putTask(task);
+      await persistNewOrUpdatedTask(task);
     }
 
     closeTaskModal();
@@ -715,7 +956,7 @@
     const id = editingTaskId;
     showConfirm("Aufgabe löschen?", "Diese Aktion kann nicht rückgängig gemacht werden.", async () => {
       tasks = tasks.filter((t) => t.id !== id);
-      await TaskDB.deleteTask(id);
+      await persistDeletedTask(id);
       closeTaskModal();
       renderAssigneeFilter();
       renderBoard();
@@ -728,6 +969,10 @@
   // Workflow (columns) modal — edits the active board's columns
   // ---------------------------------------------------------------------
   function openWorkflowModal() {
+    if (isActiveBoardLocked()) {
+      showToast("Bitte zuerst das Board entsperren.");
+      return;
+    }
     renderColumnList();
     document.getElementById("workflowModal").classList.remove("hidden");
   }
@@ -811,7 +1056,7 @@
           affected.push(t);
         }
       });
-      if (affected.length) await TaskDB.putTasks(affected);
+      if (affected.length) await persistUpdatedTasks(affected);
       columns = remaining;
       await persistColumns();
       renderColumnList();
@@ -888,7 +1133,7 @@
     if (Array.isArray(data?.boards)) {
       importList = data.boards.map((b) => ({
         board: b,
-        tasks: (data.tasks || []).filter((t) => t.boardId === b.id),
+        tasks: b.secured ? [] : (data.tasks || []).filter((t) => t.boardId === b.id),
       }));
     } else if (Array.isArray(data?.columns) && Array.isArray(data?.tasks)) {
       importList = [
@@ -912,6 +1157,26 @@
 
         importList.forEach(({ board, tasks: srcTasks }, i) => {
           const newBoardId = uid();
+
+          if (board.secured) {
+            // Secured boards stay ciphertext end-to-end — no password needed
+            // to import, and none of the internal column ids need remapping
+            // since they're only ever referenced from inside the cipher.
+            newBoards.push({
+              id: newBoardId,
+              name: board.name || "Importiertes Board",
+              color: board.color || nextBoardColor(boards.length + i),
+              secured: true,
+              salt: board.salt,
+              iv: board.iv,
+              cipher: board.cipher,
+              order: boards.length + i,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            });
+            return;
+          }
+
           const colIdMap = new Map();
           const newColumns = (Array.isArray(board.columns) && board.columns.length ? board.columns : DEFAULT_COLUMNS()).map((c) => {
             const newColId = uid();
@@ -922,6 +1187,7 @@
             id: newBoardId,
             name: board.name || "Importiertes Board",
             color: board.color || nextBoardColor(boards.length + i),
+            secured: false,
             columns: newColumns,
             order: boards.length + i,
             createdAt: Date.now(),
@@ -967,11 +1233,13 @@
         await TaskDB.clearTasks();
         await TaskDB.clearBoards();
         await TaskDB.clearMeta();
+        unlockedKeys.clear();
 
         const board = {
           id: uid(),
           name: "Mein Board",
           color: BOARD_PALETTE[0],
+          secured: false,
           columns: DEFAULT_COLUMNS(),
           order: 0,
           createdAt: Date.now(),
@@ -990,6 +1258,92 @@
   }
 
   // ---------------------------------------------------------------------
+  // Security menu (rebuilt each time the ⋮ menu opens, since it depends on
+  // whether the active board is secured / currently unlocked)
+  // ---------------------------------------------------------------------
+  function renderSecurityMenuItems() {
+    const container = document.getElementById("securityMenuItems");
+    const board = activeBoard();
+    const unlocked = !board.secured || unlockedKeys.has(board.id);
+
+    let html = "";
+    if (!board.secured) {
+      html += `<button id="btnSecureBoard" class="menu-item">🔒 Board mit Passwort sichern</button>`;
+    } else if (unlocked) {
+      html += `<button id="btnChangePassword" class="menu-item">🔑 Passwort ändern</button>`;
+      html += `<button id="btnRemovePassword" class="menu-item">🔓 Passwort entfernen</button>`;
+      html += `<button id="btnLockBoard" class="menu-item">🔒 Board sperren</button>`;
+    }
+    container.innerHTML = html;
+
+    document.getElementById("btnSecureBoard")?.addEventListener("click", () => {
+      document.getElementById("menuDropdown").classList.add("hidden");
+      if (!cryptoAvailable()) {
+        showToast("Verschlüsselung wird in diesem Browser-Kontext nicht unterstützt.");
+        return;
+      }
+      openPasswordModal("secure");
+    });
+    document.getElementById("btnChangePassword")?.addEventListener("click", () => {
+      document.getElementById("menuDropdown").classList.add("hidden");
+      openPasswordModal("change");
+    });
+    document.getElementById("btnRemovePassword")?.addEventListener("click", () => {
+      document.getElementById("menuDropdown").classList.add("hidden");
+      showConfirm("Passwort entfernen?", "Das Board wird wieder unverschlüsselt gespeichert.", async () => {
+        await removePasswordFromActiveBoard();
+        renderBoardSwitcher();
+        showToast("Passwort entfernt.");
+      });
+    });
+    document.getElementById("btnLockBoard")?.addEventListener("click", () => {
+      document.getElementById("menuDropdown").classList.add("hidden");
+      lockActiveBoard();
+    });
+  }
+
+  function openPasswordModal(mode) {
+    passwordModalMode = mode;
+    document.getElementById("passwordModalTitle").textContent = mode === "secure" ? "Board sichern" : "Passwort ändern";
+    document.getElementById("passwordModalHint").textContent =
+      mode === "secure"
+        ? "Lege ein Passwort fest, um dieses Board zu verschlüsseln. Ohne dieses Passwort sind die Daten nicht wiederherstellbar."
+        : "Lege ein neues Passwort für dieses Board fest.";
+    document.getElementById("pwField1").value = "";
+    document.getElementById("pwField2").value = "";
+    document.getElementById("passwordModalError").classList.add("hidden");
+    document.getElementById("passwordModal").classList.remove("hidden");
+    setTimeout(() => document.getElementById("pwField1").focus(), 30);
+  }
+
+  async function savePasswordModal() {
+    const pw1 = document.getElementById("pwField1").value;
+    const pw2 = document.getElementById("pwField2").value;
+    const errorEl = document.getElementById("passwordModalError");
+
+    if (!pw1 || pw1.length < 4) {
+      errorEl.textContent = "Bitte ein Passwort mit mindestens 4 Zeichen eingeben.";
+      errorEl.classList.remove("hidden");
+      return;
+    }
+    if (pw1 !== pw2) {
+      errorEl.textContent = "Die Passwörter stimmen nicht überein.";
+      errorEl.classList.remove("hidden");
+      return;
+    }
+
+    if (passwordModalMode === "secure") {
+      await secureActiveBoardWithPassword(pw1);
+      showToast("Board gesichert.");
+    } else {
+      await changeActiveBoardPassword(pw1);
+      showToast("Passwort geändert.");
+    }
+    document.getElementById("passwordModal").classList.add("hidden");
+    renderBoardSwitcher();
+  }
+
+  // ---------------------------------------------------------------------
   // Event wiring
   // ---------------------------------------------------------------------
   function wireEvents() {
@@ -1000,6 +1354,7 @@
     document.getElementById("btnMenu").addEventListener("click", (e) => {
       e.stopPropagation();
       document.getElementById("boardSwitcherDropdown").classList.add("hidden");
+      renderSecurityMenuItems();
       document.getElementById("menuDropdown").classList.toggle("hidden");
     });
     document.getElementById("btnBoardSwitcher").addEventListener("click", (e) => {
@@ -1041,6 +1396,11 @@
     });
     document.getElementById("importFile").addEventListener("change", handleImportFile);
     document.getElementById("btnAddColumn").addEventListener("click", addColumn);
+
+    document.getElementById("btnPasswordModalSave").addEventListener("click", savePasswordModal);
+    document.getElementById("pwField2").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") savePasswordModal();
+    });
 
     document.getElementById("boardTitle").addEventListener("change", async (e) => {
       const board = activeBoard();

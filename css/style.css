@@ -136,6 +136,12 @@ body {
   color: var(--text);
 }
 
+.board-lock-badge {
+  font-size: 13px;
+  flex-shrink: 0;
+  margin-left: -8px;
+}
+
 .board-switcher-wrap { position: relative; flex-shrink: 0; }
 
 .btn-board-switcher {
@@ -675,6 +681,61 @@ body {
   color: var(--text-muted);
   margin: 0 0 14px;
 }
+
+.field-error {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--danger);
+  margin: 8px 0 0;
+}
+
+/* ---------- Locked board ---------- */
+.locked-board {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  width: 320px;
+  max-width: 90vw;
+}
+.locked-icon {
+  font-size: 40px;
+  margin-bottom: 6px;
+}
+.locked-board h2 {
+  font-size: 17px;
+  margin: 0 0 4px;
+  font-weight: 700;
+  color: var(--text);
+}
+.locked-board p {
+  font-size: 13.5px;
+  color: var(--text-muted);
+  margin: 0 0 18px;
+}
+.unlock-form {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+.unlock-form input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 14px;
+  font-family: inherit;
+  outline: none;
+}
+.unlock-form input:focus { border-color: var(--primary); }
+.unlock-form .field-error { width: 100%; text-align: left; }
 
 .task-meta {
   margin-top: 14px;
