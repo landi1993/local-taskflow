@@ -7,17 +7,20 @@
   // ---------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------
-  let tasks = [];
-  let columns = [];
-  let boardTitle = "Mein Board";
+  let boards = [];
+  let activeBoardId = null;
+  let tasks = []; // tasks of the active board only
+  let columns = []; // == activeBoard().columns (same reference)
   let theme = null; // 'light' | 'dark' | null (system)
   let editingTaskId = null;
-  let defaultNewStatus = null;
   let confirmCallback = null;
   let draggedTaskId = null;
   let draggedColIndex = null;
+  let draggedBoardIndex = null;
 
   const filters = { search: "", priority: "", assignee: "" };
+
+  const BOARD_PALETTE = ["#6366f1", "#22a75f", "#f59e0b", "#a855f7", "#e64c4c", "#0ea5e9", "#ec4899", "#14b8a6"];
 
   const DEFAULT_COLUMNS = () => [
     { id: uid(), name: "Backlog", color: "#94a3b8" },
@@ -81,46 +84,105 @@
     return Math.max(...inCol.map((t) => t.order ?? 0)) + 1;
   }
 
+  function activeBoard() {
+    return boards.find((b) => b.id === activeBoardId);
+  }
+
+  function nextBoardColor(index) {
+    return BOARD_PALETTE[index % BOARD_PALETTE.length];
+  }
+
   // ---------------------------------------------------------------------
   // Persistence
   // ---------------------------------------------------------------------
   async function persistColumns() {
-    await TaskDB.setMeta("columns", columns);
+    const board = activeBoard();
+    board.columns = columns;
+    board.updatedAt = Date.now();
+    await TaskDB.putBoard(board);
   }
-  async function persistBoardTitle() {
-    await TaskDB.setMeta("boardTitle", boardTitle);
+  async function saveActiveBoard() {
+    const board = activeBoard();
+    board.updatedAt = Date.now();
+    await TaskDB.putBoard(board);
+  }
+  async function persistActiveBoardId() {
+    await TaskDB.setMeta("activeBoardId", activeBoardId);
   }
   async function persistTheme() {
     await TaskDB.setMeta("theme", theme);
   }
 
   async function init() {
-    columns = (await TaskDB.getMeta("columns")) || DEFAULT_COLUMNS();
-    if (!(await TaskDB.getMeta("columns"))) await persistColumns();
+    boards = await TaskDB.getAllBoards();
 
-    boardTitle = (await TaskDB.getMeta("boardTitle")) ?? "Mein Board";
+    if (boards.length === 0) {
+      await migrateOrSeed();
+      boards = await TaskDB.getAllBoards();
+    }
+
+    boards.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+
+    activeBoardId = await TaskDB.getMeta("activeBoardId");
+    if (!activeBoardId || !boards.some((b) => b.id === activeBoardId)) {
+      activeBoardId = boards[0].id;
+      await persistActiveBoardId();
+    }
+
     theme = (await TaskDB.getMeta("theme")) ?? null;
     applyTheme();
 
-    tasks = await TaskDB.getAllTasks();
+    await loadActiveBoardData();
+  }
 
-    const seeded = await TaskDB.getMeta("seeded");
-    if (!seeded && tasks.length === 0) {
-      await seedDemoData();
-      tasks = await TaskDB.getAllTasks();
-      await TaskDB.setMeta("seeded", true);
+  // Handles both a completely fresh install (seed demo content) and an
+  // upgrade from the single-board schema (wrap existing data as board #1).
+  async function migrateOrSeed() {
+    const legacyColumns = await TaskDB.getMeta("columns");
+    const legacyTitle = await TaskDB.getMeta("boardTitle");
+    const legacySeeded = await TaskDB.getMeta("seeded");
+    const legacyTasks = await TaskDB.getAllTasks();
+
+    const board = {
+      id: uid(),
+      name: legacyTitle || "Mein Board",
+      color: BOARD_PALETTE[0],
+      columns: legacyColumns || DEFAULT_COLUMNS(),
+      order: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await TaskDB.putBoard(board);
+    await TaskDB.setMeta("activeBoardId", board.id);
+
+    if (legacyTasks.length) {
+      const tagged = legacyTasks.map((t) => ({ ...t, boardId: board.id }));
+      await TaskDB.putTasks(tagged);
+    } else if (!legacySeeded) {
+      await seedDemoData(board);
     }
 
-    document.getElementById("boardTitle").value = boardTitle;
+    await TaskDB.deleteMeta("columns");
+    await TaskDB.deleteMeta("boardTitle");
+    await TaskDB.deleteMeta("seeded");
+  }
+
+  async function loadActiveBoardData() {
+    const board = activeBoard();
+    columns = board.columns;
+    tasks = await TaskDB.getTasksByBoard(activeBoardId);
+    document.getElementById("boardTitle").value = board.name;
+    await renderBoardSwitcher();
     renderAssigneeFilter();
     renderBoard();
   }
 
-  async function seedDemoData() {
-    const [backlog, todo, progress] = columns;
+  async function seedDemoData(board) {
+    const [backlog, todo, progress] = board.columns;
     const demo = [
       {
         id: uid(),
+        boardId: board.id,
         title: "Willkommen bei TaskFlow 👋",
         description: "Das ist eine Beispielaufgabe. Klicke sie an, um sie zu bearbeiten, per Drag & Drop zwischen Spalten verschieben, oder lösche sie einfach.",
         status: backlog.id,
@@ -134,6 +196,7 @@
       },
       {
         id: uid(),
+        boardId: board.id,
         title: "Workflow an dein Team anpassen",
         description: "Über das Menü oben rechts kannst du Spalten (Status) hinzufügen, umbenennen, umfärben oder löschen.",
         status: todo.id,
@@ -147,8 +210,9 @@
       },
       {
         id: uid(),
+        boardId: board.id,
         title: "Daten sichern per JSON-Export",
-        description: "Exportiere jederzeit dein komplettes Board als JSON-Datei und importiere es später wieder — auch auf einem anderen Gerät.",
+        description: "Exportiere jederzeit alle deine Boards als JSON-Datei und importiere sie später wieder — auch auf einem anderen Gerät.",
         status: progress ? progress.id : todo.id,
         priority: "high",
         assignee: "",
@@ -182,6 +246,165 @@
   }
 
   // ---------------------------------------------------------------------
+  // Boards
+  // ---------------------------------------------------------------------
+  async function renderBoardSwitcher() {
+    document.getElementById("boardTitle").value = activeBoard().name;
+    const list = document.getElementById("boardSwitcherList");
+    list.innerHTML = "";
+    const counts = await Promise.all(boards.map((b) => TaskDB.countTasksByBoard(b.id)));
+    boards.forEach((b, idx) => {
+      const btn = document.createElement("button");
+      btn.className = "board-switcher-item" + (b.id === activeBoardId ? " active" : "");
+      btn.innerHTML = `
+        <span class="board-switcher-dot" style="background:${escapeHtml(b.color || "#6366f1")}"></span>
+        <span class="board-switcher-name" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
+        <span class="board-switcher-count">${counts[idx]}</span>
+      `;
+      btn.addEventListener("click", () => switchBoard(b.id));
+      list.appendChild(btn);
+    });
+  }
+
+  async function switchBoard(id) {
+    document.getElementById("boardSwitcherDropdown").classList.add("hidden");
+    if (id === activeBoardId) return;
+    activeBoardId = id;
+    await persistActiveBoardId();
+
+    filters.search = "";
+    filters.priority = "";
+    filters.assignee = "";
+    document.getElementById("searchInput").value = "";
+    document.getElementById("priorityFilter").value = "";
+
+    await loadActiveBoardData();
+  }
+
+  async function quickNewBoard() {
+    const board = {
+      id: uid(),
+      name: "Neues Board",
+      color: nextBoardColor(boards.length),
+      columns: DEFAULT_COLUMNS(),
+      order: boards.length ? Math.max(...boards.map((b) => b.order ?? 0)) + 1 : 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    boards.push(board);
+    await TaskDB.putBoard(board);
+    await switchBoard(board.id);
+    showToast("Neues Board erstellt.");
+  }
+
+  async function addBoardFromModal() {
+    const board = {
+      id: uid(),
+      name: "Neues Board",
+      color: nextBoardColor(boards.length),
+      columns: DEFAULT_COLUMNS(),
+      order: boards.length ? Math.max(...boards.map((b) => b.order ?? 0)) + 1 : 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    boards.push(board);
+    await TaskDB.putBoard(board);
+    renderBoardList();
+    renderBoardSwitcher();
+  }
+
+  function openBoardsModal() {
+    renderBoardList();
+    document.getElementById("boardsModal").classList.remove("hidden");
+  }
+
+  function renderBoardList() {
+    const list = document.getElementById("boardList");
+    list.innerHTML = "";
+    boards.forEach((b, idx) => {
+      const item = document.createElement("div");
+      item.className = "column-list-item";
+      item.draggable = true;
+      item.dataset.index = idx;
+      item.innerHTML = `
+        <span class="col-drag-handle">⠿</span>
+        <input type="color" class="col-color" value="${escapeHtml(b.color || "#6366f1")}" title="Farbe" />
+        <input type="text" class="col-name-input" value="${escapeHtml(b.name)}" maxlength="60" />
+        <button class="col-delete" title="Board löschen">🗑️</button>
+      `;
+
+      item.querySelector(".col-color").addEventListener("input", async (e) => {
+        b.color = e.target.value;
+        await TaskDB.putBoard(b);
+        renderBoardSwitcher();
+      });
+      item.querySelector(".col-name-input").addEventListener("input", (e) => {
+        b.name = e.target.value;
+      });
+      item.querySelector(".col-name-input").addEventListener("change", async () => {
+        b.name = b.name.trim() || "Unbenanntes Board";
+        await TaskDB.putBoard(b);
+        renderBoardList();
+        renderBoardSwitcher();
+      });
+      item.querySelector(".col-delete").addEventListener("click", () => requestDeleteBoard(b.id));
+
+      item.addEventListener("dragstart", () => {
+        draggedBoardIndex = idx;
+        setTimeout(() => item.classList.add("dragging"), 0);
+      });
+      item.addEventListener("dragend", () => item.classList.remove("dragging"));
+      item.addEventListener("dragover", (e) => e.preventDefault());
+      item.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        if (draggedBoardIndex === null || draggedBoardIndex === idx) return;
+        const rect = item.getBoundingClientRect();
+        const before = e.clientY - rect.top < rect.height / 2;
+        const moved = boards.splice(draggedBoardIndex, 1)[0];
+        let target = idx;
+        if (draggedBoardIndex < idx && !before) target = idx;
+        else if (draggedBoardIndex < idx && before) target = idx - 1;
+        else if (draggedBoardIndex > idx && !before) target = idx + 1;
+        boards.splice(target, 0, moved);
+        draggedBoardIndex = null;
+        boards.forEach((bd, i) => {
+          bd.order = i;
+        });
+        await TaskDB.putBoards(boards);
+        renderBoardList();
+        renderBoardSwitcher();
+      });
+
+      list.appendChild(item);
+    });
+  }
+
+  function requestDeleteBoard(boardId) {
+    if (boards.length <= 1) {
+      showToast("Es muss mindestens ein Board geben.");
+      return;
+    }
+    const b = boards.find((bb) => bb.id === boardId);
+    showConfirm(
+      "Board löschen?",
+      `"${b.name}" und alle enthaltenen Aufgaben werden unwiderruflich gelöscht.`,
+      async () => {
+        await TaskDB.deleteTasksByBoard(boardId);
+        await TaskDB.deleteBoard(boardId);
+        boards = boards.filter((bb) => bb.id !== boardId);
+        if (activeBoardId === boardId) {
+          activeBoardId = boards[0].id;
+          await persistActiveBoardId();
+          await loadActiveBoardData();
+        }
+        renderBoardList();
+        renderBoardSwitcher();
+        showToast("Board gelöscht.");
+      }
+    );
+  }
+
+  // ---------------------------------------------------------------------
   // Filtering
   // ---------------------------------------------------------------------
   function matchesFilters(task) {
@@ -211,7 +434,8 @@
     select.innerHTML =
       '<option value="">Alle Personen</option>' +
       names.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
-    if (names.includes(current)) select.value = current;
+    select.value = names.includes(current) ? current : "";
+    filters.assignee = select.value;
   }
 
   // ---------------------------------------------------------------------
@@ -378,10 +602,9 @@
     orderedIds.forEach((id, idx) => {
       const t = tasks.find((tt) => tt.id === id);
       if (!t) return;
-      const wasStatus = t.status;
       t.status = newColId;
       t.order = idx;
-      if (wasStatus !== newColId || true) t.updatedAt = Date.now();
+      t.updatedAt = Date.now();
       changed.push(t);
     });
     await TaskDB.putTasks(changed);
@@ -464,6 +687,7 @@
     } else {
       const task = {
         id: uid(),
+        boardId: activeBoardId,
         title,
         description,
         status,
@@ -482,6 +706,7 @@
     closeTaskModal();
     renderAssigneeFilter();
     renderBoard();
+    renderBoardSwitcher();
     showToast("Aufgabe gespeichert.");
   }
 
@@ -494,12 +719,13 @@
       closeTaskModal();
       renderAssigneeFilter();
       renderBoard();
+      renderBoardSwitcher();
       showToast("Aufgabe gelöscht.");
     });
   }
 
   // ---------------------------------------------------------------------
-  // Workflow (columns) modal
+  // Workflow (columns) modal — edits the active board's columns
   // ---------------------------------------------------------------------
   function openWorkflowModal() {
     renderColumnList();
@@ -595,8 +821,7 @@
   }
 
   function addColumn() {
-    const palette = ["#6366f1", "#22a75f", "#f59e0b", "#a855f7", "#e64c4c", "#0ea5e9", "#94a3b8"];
-    const color = palette[columns.length % palette.length];
+    const color = nextBoardColor(columns.length);
     columns.push({ id: uid(), name: "Neue Spalte", color });
     persistColumns();
     renderColumnList();
@@ -614,16 +839,17 @@
   }
 
   // ---------------------------------------------------------------------
-  // Export / Import
+  // Export / Import — operates on ALL boards (full backup)
   // ---------------------------------------------------------------------
-  function exportData() {
+  async function exportData() {
+    const allTasks = await TaskDB.getAllTasks();
     const payload = {
       app: "TaskFlow",
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
-      boardTitle,
-      columns,
-      tasks,
+      activeBoardId,
+      boards,
+      tasks: allTasks,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -656,48 +882,79 @@
       return;
     }
 
-    if (!data || !Array.isArray(data.tasks) || !Array.isArray(data.columns)) {
+    // Support both the current multi-board export format and the older
+    // single-board format, normalized into a list of {board, tasks} pairs.
+    let importList = [];
+    if (Array.isArray(data?.boards)) {
+      importList = data.boards.map((b) => ({
+        board: b,
+        tasks: (data.tasks || []).filter((t) => t.boardId === b.id),
+      }));
+    } else if (Array.isArray(data?.columns) && Array.isArray(data?.tasks)) {
+      importList = [
+        {
+          board: { name: data.boardTitle || "Importiertes Board", columns: data.columns },
+          tasks: data.tasks,
+        },
+      ];
+    } else {
       showToast("Diese Datei enthält kein gültiges TaskFlow-Board.");
       return;
     }
 
+    const totalTasks = importList.reduce((sum, ib) => sum + ib.tasks.length, 0);
     showConfirm(
-      "Board importieren?",
-      `Das aktuelle Board wird durch die Datei ersetzt (${data.tasks.length} Aufgabe(n), ${data.columns.length} Spalte(n)). Fortfahren?`,
+      "Boards importieren?",
+      `${importList.length} Board(s) mit insgesamt ${totalTasks} Aufgabe(n) werden als neue Board(s) hinzugefügt. Bestehende Boards bleiben erhalten.`,
       async () => {
-        await TaskDB.clearTasks();
-        await TaskDB.clearMeta();
+        const newBoards = [];
+        const newTasks = [];
 
-        columns = data.columns.map((c) => ({
-          id: c.id || uid(),
-          name: c.name || "Spalte",
-          color: c.color || "#6366f1",
-        }));
-        tasks = data.tasks.map((t) => ({
-          id: t.id || uid(),
-          title: t.title || "Unbenannt",
-          description: t.description || "",
-          status: t.status || columns[0].id,
-          priority: ["urgent", "high", "medium", "low"].includes(t.priority) ? t.priority : "medium",
-          assignee: t.assignee || "",
-          dueDate: t.dueDate || "",
-          labels: Array.isArray(t.labels) ? t.labels : [],
-          order: typeof t.order === "number" ? t.order : 0,
-          createdAt: t.createdAt || Date.now(),
-          updatedAt: t.updatedAt || Date.now(),
-        }));
-        boardTitle = data.boardTitle || "Mein Board";
+        importList.forEach(({ board, tasks: srcTasks }, i) => {
+          const newBoardId = uid();
+          const colIdMap = new Map();
+          const newColumns = (Array.isArray(board.columns) && board.columns.length ? board.columns : DEFAULT_COLUMNS()).map((c) => {
+            const newColId = uid();
+            if (c.id) colIdMap.set(c.id, newColId);
+            return { id: newColId, name: c.name || "Spalte", color: c.color || "#6366f1" };
+          });
+          const newBoard = {
+            id: newBoardId,
+            name: board.name || "Importiertes Board",
+            color: board.color || nextBoardColor(boards.length + i),
+            columns: newColumns,
+            order: boards.length + i,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          newBoards.push(newBoard);
 
-        await persistColumns();
-        await persistBoardTitle();
-        await TaskDB.setMeta("seeded", true);
-        await TaskDB.setMeta("theme", theme);
-        await TaskDB.putTasks(tasks);
+          srcTasks.forEach((t) => {
+            newTasks.push({
+              id: uid(),
+              boardId: newBoardId,
+              title: t.title || "Unbenannt",
+              description: t.description || "",
+              status: colIdMap.get(t.status) || newColumns[0].id,
+              priority: ["urgent", "high", "medium", "low"].includes(t.priority) ? t.priority : "medium",
+              assignee: t.assignee || "",
+              dueDate: t.dueDate || "",
+              labels: Array.isArray(t.labels) ? t.labels : [],
+              order: typeof t.order === "number" ? t.order : 0,
+              createdAt: t.createdAt || Date.now(),
+              updatedAt: Date.now(),
+            });
+          });
+        });
 
-        document.getElementById("boardTitle").value = boardTitle;
-        renderAssigneeFilter();
-        renderBoard();
-        showToast("Board importiert.");
+        boards.push(...newBoards);
+        await TaskDB.putBoards(newBoards);
+        await TaskDB.putTasks(newTasks);
+
+        activeBoardId = newBoards[0].id;
+        await persistActiveBoardId();
+        await loadActiveBoardData();
+        showToast(`${newBoards.length} Board(s) importiert.`);
       }
     );
   }
@@ -705,19 +962,28 @@
   async function clearAllData() {
     showConfirm(
       "Alle Daten löschen?",
-      "Alle Aufgaben und Einstellungen werden unwiderruflich gelöscht.",
+      "Alle Boards, Aufgaben und Einstellungen werden unwiderruflich gelöscht.",
       async () => {
         await TaskDB.clearTasks();
+        await TaskDB.clearBoards();
         await TaskDB.clearMeta();
-        tasks = [];
-        columns = DEFAULT_COLUMNS();
-        boardTitle = "Mein Board";
-        await persistColumns();
-        await persistBoardTitle();
-        await TaskDB.setMeta("seeded", true);
-        document.getElementById("boardTitle").value = boardTitle;
-        renderAssigneeFilter();
-        renderBoard();
+
+        const board = {
+          id: uid(),
+          name: "Mein Board",
+          color: BOARD_PALETTE[0],
+          columns: DEFAULT_COLUMNS(),
+          order: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        await TaskDB.putBoard(board);
+        await seedDemoData(board);
+
+        boards = [board];
+        activeBoardId = board.id;
+        await persistActiveBoardId();
+        await loadActiveBoardData();
         showToast("Alle Daten gelöscht.");
       }
     );
@@ -733,9 +999,25 @@
 
     document.getElementById("btnMenu").addEventListener("click", (e) => {
       e.stopPropagation();
+      document.getElementById("boardSwitcherDropdown").classList.add("hidden");
       document.getElementById("menuDropdown").classList.toggle("hidden");
     });
-    document.addEventListener("click", () => document.getElementById("menuDropdown").classList.add("hidden"));
+    document.getElementById("btnBoardSwitcher").addEventListener("click", (e) => {
+      e.stopPropagation();
+      document.getElementById("menuDropdown").classList.add("hidden");
+      document.getElementById("boardSwitcherDropdown").classList.toggle("hidden");
+    });
+    document.addEventListener("click", () => {
+      document.getElementById("menuDropdown").classList.add("hidden");
+      document.getElementById("boardSwitcherDropdown").classList.add("hidden");
+    });
+
+    document.getElementById("btnQuickNewBoard").addEventListener("click", () => quickNewBoard());
+    document.getElementById("btnManageBoards").addEventListener("click", () => {
+      document.getElementById("boardSwitcherDropdown").classList.add("hidden");
+      openBoardsModal();
+    });
+    document.getElementById("btnAddBoard").addEventListener("click", addBoardFromModal);
 
     document.getElementById("btnWorkflow").addEventListener("click", () => {
       document.getElementById("menuDropdown").classList.add("hidden");
@@ -760,10 +1042,12 @@
     document.getElementById("importFile").addEventListener("change", handleImportFile);
     document.getElementById("btnAddColumn").addEventListener("click", addColumn);
 
-    document.getElementById("boardTitle").addEventListener("change", (e) => {
-      boardTitle = e.target.value.trim() || "Mein Board";
-      e.target.value = boardTitle;
-      persistBoardTitle();
+    document.getElementById("boardTitle").addEventListener("change", async (e) => {
+      const board = activeBoard();
+      board.name = e.target.value.trim() || "Mein Board";
+      e.target.value = board.name;
+      await saveActiveBoard();
+      renderBoardSwitcher();
     });
 
     document.getElementById("searchInput").addEventListener("input", (e) => {

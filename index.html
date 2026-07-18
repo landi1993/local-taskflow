@@ -20,6 +20,17 @@
       <div class="board-title-wrap">
         <input id="boardTitle" class="board-title" value="Mein Board" spellcheck="false" />
       </div>
+      <div class="board-switcher-wrap">
+        <button id="btnBoardSwitcher" class="btn-board-switcher" title="Board wechseln">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <div id="boardSwitcherDropdown" class="menu-dropdown hidden">
+          <div id="boardSwitcherList" class="board-switcher-list"></div>
+          <div class="menu-sep"></div>
+          <button id="btnQuickNewBoard" class="menu-item">+ Neues Board</button>
+          <button id="btnManageBoards" class="menu-item">⚙️ Boards verwalten</button>
+        </div>
+      </div>
     </div>
 
     <div class="topbar-center">
@@ -50,7 +61,7 @@
         </button>
         <div id="menuDropdown" class="menu-dropdown hidden">
           <button id="btnWorkflow" class="menu-item">⚙️ Workflow anpassen</button>
-          <button id="btnExport" class="menu-item">⬇️ Als JSON exportieren</button>
+          <button id="btnExport" class="menu-item">⬇️ Alle Boards exportieren</button>
           <button id="btnImport" class="menu-item">⬆️ Aus JSON importieren</button>
           <button id="btnTheme" class="menu-item">🌓 Hell / Dunkel</button>
           <div class="menu-sep"></div>
@@ -137,6 +148,25 @@
       <p class="hint">Lege die Spalten (Status) deines Boards fest und ordne sie per Drag &amp; Drop.</p>
       <div id="columnList" class="column-list"></div>
       <button id="btnAddColumn" class="btn btn-ghost btn-add-col">+ Spalte hinzufügen</button>
+    </div>
+    <div class="modal-footer">
+      <div class="spacer"></div>
+      <button class="btn btn-primary" data-close>Fertig</button>
+    </div>
+  </div>
+</div>
+
+<!-- Boards Modal -->
+<div id="boardsModal" class="modal-overlay hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Boards verwalten</h2>
+      <button class="modal-close" data-close>&times;</button>
+    </div>
+    <div class="modal-body">
+      <p class="hint">Lege mehrere Boards an (z.B. pro Projekt oder Team) und ordne sie per Drag &amp; Drop.</p>
+      <div id="boardList" class="column-list"></div>
+      <button id="btnAddBoard" class="btn btn-ghost btn-add-col">+ Board hinzufügen</button>
     </div>
     <div class="modal-footer">
       <div class="spacer"></div>
