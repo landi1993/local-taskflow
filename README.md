@@ -16,12 +16,22 @@ Eine einfache, hübsche Aufgabenverwaltung im Jira-Stil — läuft **100% lokal 
 
 ## Verwendung
 
-Einfach `index.html` im Browser öffnen (Doppelklick genügt) oder lokal servieren, z. B.:
+**Zum Verteilen an andere:** `dist/taskflow.html` ist eine einzige, self-contained HTML-Datei (CSS und JS bereits inline) — einfach diese eine Datei weitergeben, kein Ordner, kein Server nötig. Doppelklick öffnet sie direkt im Browser.
+
+**Zum Entwickeln:** Quelle bleibt in `index.html` + `css/` + `js/` aufgeteilt. Einfach `index.html` im Browser öffnen (Doppelklick genügt) oder lokal servieren, z. B.:
 
 ```bash
 python3 -m http.server 8000
 # dann http://localhost:8000 öffnen
 ```
+
+Nach jeder Änderung an `index.html`, `css/style.css` oder `js/*.js` `dist/taskflow.html` neu erzeugen:
+
+```bash
+node build.js
+```
+
+Das Skript hat keine Abhängigkeiten (nur Node.js nötig) und bündelt die Quelldateien 1:1 in `dist/taskflow.html`.
 
 Alle Daten (Boards, Aufgaben, Workflows, Theme) werden automatisch in der IndexedDB-Datenbank `taskflow-db` des Browsers gespeichert. Über den Pfeil neben dem Board-Namen wechselst du zwischen Boards oder legst neue an; über das Menü (⋮ oben rechts) lassen sich alle Boards jederzeit als JSON-Datei exportieren und wieder importieren.
 
@@ -41,10 +51,12 @@ Das schützt zuverlässig vor beiläufigem Zugriff (z.B. jemand blättert durch 
 ## Projektstruktur
 
 ```
-index.html      Struktur & Modals
-css/style.css   Design (hell/dunkel, responsive)
-js/db.js        IndexedDB-Wrapper
-js/app.js       App-Logik (State, Rendering, Drag & Drop, Import/Export)
+index.html          Struktur & Modals (Quelle)
+css/style.css        Design (hell/dunkel, responsive) (Quelle)
+js/db.js             IndexedDB-Wrapper (Quelle)
+js/app.js            App-Logik (State, Rendering, Drag & Drop, Import/Export) (Quelle)
+build.js             Bündelt die Quelldateien zu dist/taskflow.html
+dist/taskflow.html   Generiert — die self-contained Datei zum Verteilen
 ```
 
-Kein Build-Schritt, keine Abhängigkeiten, kein Framework.
+Keine Abhängigkeiten, kein Framework — `build.js` ist ein einfaches Node-Skript ganz ohne npm-Pakete.
